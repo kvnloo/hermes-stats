@@ -52,6 +52,7 @@ class Call:
     stop: str
     duration: float | None  # ms, inferred
     tools: int  # tool results that followed this call
+    usage_recorded: bool = True
 
     @property
     def tokens(self) -> float:
@@ -183,7 +184,7 @@ def _pick(rows: list[_Usage], at: int) -> _Usage | None:
     return min(rows, key=lambda row: (distance(row), -(row.first or 0)))
 
 
-def _load_profile(profile: str, path: Path, upper: float) -> tuple[list[Call], list[ToolUse], list[Session], int]:
+def _load_profile(profile: str, path: Path, upper: float) -> tuple[list[Call], list[ToolUse], list[Session], int, int]:
     uri = path.expanduser().resolve().as_uri() + "?mode=ro"
     with closing(sqlite3.connect(uri, uri=True, timeout=2)) as db:
         session_rows = db.execute("""
@@ -204,10 +205,27 @@ def _load_profile(profile: str, path: Path, upper: float) -> tuple[list[Call], l
             ORDER BY session_id, id""").fetchall()
 
     usage: dict[str, list[_Usage]] = defaultdict(list)
-    for sid, model, provider, task, calls, i, o, cr, cw, r, est, actual, first, last in usage_rows:
+    known: dict[tuple, set[str]] = defaultdict(set)
+    def known_provider(value: str | None) -> bool:
+        return (value or "").strip().casefold() not in ("", "unknown")
+
+    def fingerprint(row: tuple) -> tuple:
+        return row[:2] + row[3:]
+
+    for row in usage_rows:
+        if known_provider(row[2]):
+            known[fingerprint(row)].add(row[2])
+    duplicates = 0
+    for raw in usage_rows:
+        sid, model, provider, task, calls, i, o, cr, cw, r, est, actual, first, last = raw
+        # Never equate nearby, partial, undated or ambiguously attributed ledger rows.
+        if (not known_provider(provider) and calls and _ms(first, upper) is not None
+                and _ms(last, upper) is not None and first <= last and len(known.get(fingerprint(raw), ())) == 1):
+            duplicates += 1
+            continue
         cost = actual if isinstance(actual, (int, float)) and actual > 0 else est
         cost = float(cost) if isinstance(cost, (int, float)) and math.isfinite(cost) and cost > 0 else 0.0
-        usage[sid].append(_Usage(str(model or "unknown"), str(provider or "unknown"), str(task or ""),
+        usage[sid].append(_Usage(str(model or "unknown"), str(provider) if known_provider(provider) else "unknown", str(task or ""),
                                  _count(calls), _count(i), _count(o), _count(cr), _count(cw), _count(r),
                                  cost, _ms(first, upper), _ms(last, upper)))
 
@@ -277,7 +295,7 @@ def _load_profile(profile: str, path: Path, upper: float) -> tuple[list[Call], l
             calls.append(Call(_id(profile, "m", turn.mid), turn.at, profile, key, project, row.model,
                               row.provider, "turn", agent, 1, row.input / n, row.output / n,
                               row.cache_read / n, row.cache_write / n, row.reasoning / n, row.cost / n,
-                              row.unpriced, turn.stop, turn.duration, turn.tools))
+                              row.unpriced, turn.stop, turn.duration, turn.tools, row is not fallback))
         # Usage nobody's messages can carry stays countable as one batch at its last sighting.
         for row in rows:
             if row.task == "" and shares.get(id(row)):
@@ -291,7 +309,7 @@ def _load_profile(profile: str, path: Path, upper: float) -> tuple[list[Call], l
         sessions.append(Session(key, profile, source, project, agent,
                                 _key(profile, parent) if parent else None, start,
                                 end if end is not None and end >= start else None, tuple(steps)))
-    return calls, tools, sessions, skipped
+    return calls, tools, sessions, skipped, duplicates
 
 
 def load(found: list[tuple[str, Path]], *, now: float | None = None) -> HermesData:
@@ -303,11 +321,13 @@ def load(found: list[tuple[str, Path]], *, now: float | None = None) -> HermesDa
     profiles: list[str] = []
     for profile, path in found:
         try:
-            c, t, s, skipped = _load_profile(profile, path, upper)
+            c, t, s, skipped, duplicates = _load_profile(profile, path, upper)
         except sqlite3.Error:
             notices.append(f"Profile {profile}: session store unreadable or on an unsupported schema.")
             continue
         profiles.append(profile)
+        if duplicates:
+            notices.append(f"Profile {profile}: {duplicates} exact unknown-provider duplicate usage rows skipped.")
         calls += c
         tools += t
         sessions.update((session.key, session) for session in s)

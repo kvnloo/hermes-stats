@@ -16,7 +16,7 @@ import time
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
-from . import stats_api, stats_hermes, stats_insights, stats_narrate, stats_voice
+from . import stats_api, stats_hermes, stats_insights, stats_narrate, stats_usage, stats_voice
 
 DIST = Path(__file__).resolve().parent / "stats" / "dist"
 ASSETS = {
@@ -68,13 +68,18 @@ class Models:
     voice: stats_voice.VoiceData
     version: int
     last_write_ms: int
+    usage: stats_usage.UsageData = stats_usage.UsageData()
 
 
 class Source:
     """Read models cached by a fingerprint of their files; reloads when Hermes or z0live writes."""
 
-    def __init__(self, home: Path, voice_root: Path) -> None:
+    def __init__(self, home: Path, voice_root: Path, usage_dir: Path | None = None,
+                 *, voice_location: str | None = None) -> None:
         self.home, self.voice_root = home, voice_root
+        configured = os.environ.get("HERMES_STATS_USAGE_DIR")
+        self.usage_dir = usage_dir if usage_dir is not None else Path(configured).expanduser() if configured else None
+        self.voice_location = stats_usage.label(voice_location or os.environ.get("HERMES_STATS_VOICE_LOCATION"))
         self._lock = threading.Lock()
         self._fingerprint: tuple | None = None
         self._models: Models | None = None
@@ -82,13 +87,16 @@ class Source:
     def _scan(self) -> tuple[tuple, int]:
         files = [p for _, db in stats_hermes.stores(self.home) for p in (db, db.with_name(db.name + "-wal"))]
         files += sorted(self.voice_root.glob("*/*.jsonl")) if self.voice_root.is_dir() else []
+        files += stats_usage.files(self.usage_dir)
+        if self.usage_dir is not None:
+            files.append(self.usage_dir)
         seen, newest = [], 0
         for path in files:
             try:
-                stat = path.stat()
+                stat = path.lstat() if path == self.usage_dir or path.is_symlink() else path.stat()
             except OSError:
                 continue
-            seen.append((str(path), stat.st_mtime_ns, stat.st_size))
+            seen.append((str(path), stat.st_dev, stat.st_ino, stat.st_ctime_ns, stat.st_mtime_ns, stat.st_size))
             newest = max(newest, stat.st_mtime_ns)
         return tuple(seen), newest // 1_000_000
 
@@ -98,7 +106,8 @@ class Source:
             if self._models is None or fingerprint != self._fingerprint:
                 version = self._models.version + 1 if self._models else 1
                 self._models = Models(stats_hermes.load(stats_hermes.stores(self.home)),
-                                      stats_voice.load(self.voice_root), version, newest)
+                                      stats_voice.load(self.voice_root, location=self.voice_location), version, newest,
+                                      stats_usage.load(self.usage_dir))
                 self._fingerprint = fingerprint
             return self._models
 
@@ -149,7 +158,7 @@ def get_api(app: App, path: str, query: str) -> tuple[int, Any]:
         if path == "/api/insights/narrative":
             payload = insights(models, _range(query), now)[1]
             return 200, stats_narrate.narrate(payload, app.llm, app.cache, cached_only=True)
-        return 200, stats_api.route(path, query, models.hermes, models.voice, now)
+        return 200, stats_api.route(path, query, models.hermes, models.voice, now, models.usage)
     except stats_api.NotFound as exc:
         return 404, {"error": str(exc)}
     except stats_api.BadRequest as exc:
@@ -296,7 +305,7 @@ def snapshot_api(models: Models, now_ms: int, llm: stats_narrate.Llm | None = No
     api: dict[str, Any] = {}
 
     def put(key: str, path: str, query: str = "") -> None:
-        api[key] = stats_api.route(path, query, hermes, voice, now_ms)
+        api[key] = stats_api.route(path, query, hermes, voice, now_ms, models.usage)
 
     linked: list[str] = []
     for name in stats_api.RANGES:
@@ -399,6 +408,9 @@ def setup_cli(parser) -> None:
     for p in (serve_p, snap, ins):
         p.add_argument("--voice-traces", metavar="DIR", help="z0live voice-trace directory")
         add_llm_args(p)
+    for p in (serve_p, snap):
+        p.add_argument("--usage-dir", type=Path, metavar="DIR", help="Metadata-only external model usage JSONL directory")
+        p.add_argument("--voice-location", metavar="LABEL", help="Model dashboard location label for this voice trace root")
     parser.set_defaults(stats_help=parser.print_help)
 
 
@@ -419,7 +431,8 @@ def run_cli(args, home: Path | None = None, host_llm: Any = None) -> int:
     if cmd == "insights":
         print(insights_text(home, args.range, llm, args.narrate, voice, args.json))
         return 0
-    source = Source(stats_hermes.root_of(home), voice)
+    usage_dir = args.usage_dir.expanduser() if args.usage_dir else None
+    source = Source(stats_hermes.root_of(home), voice, usage_dir, voice_location=args.voice_location)
     if cmd == "snapshot":
         print(publish_snapshot(source, Path(args.file).expanduser(), llm if args.narrate else None,
                                default_cache()))

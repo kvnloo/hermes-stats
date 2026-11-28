@@ -76,6 +76,7 @@ export interface ModelDashboardStats {
 	byModel: ModelStats[];
 	modelSeries: ModelTimeSeriesPoint[];
 	modelPerformanceSeries: ModelPerformancePoint[];
+	notices?: string[];
 }
 
 export interface ProfileCost {

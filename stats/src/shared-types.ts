@@ -57,7 +57,19 @@ export interface AggregatedStats {
 /**
  * Stats grouped by model.
  */
-export interface ModelStats extends AggregatedStats {
+export interface ModelUsageMetrics {
+	requests: number;
+	tokens: number | null;
+	p50Ms: number | null;
+	p90Ms: number | null;
+	cost: number | null;
+	failures: number | null;
+	location: string | null;
+	source: string | null;
+	sources: string[];
+}
+
+export interface ModelStats extends AggregatedStats, Partial<ModelUsageMetrics> {
 	model: string;
 	provider: string;
 }
@@ -88,7 +100,7 @@ export interface TimeSeriesPoint {
 /**
  * Model usage time series data point (daily buckets).
  */
-export interface ModelTimeSeriesPoint {
+export interface ModelTimeSeriesPoint extends Partial<ModelUsageMetrics> {
 	/** Bucket timestamp (start of day) */
 	timestamp: number;
 	/** Model name */
@@ -102,15 +114,7 @@ export interface ModelTimeSeriesPoint {
 /**
  * Model performance time series data point (daily buckets).
  */
-export interface ModelPerformancePoint {
-	/** Bucket timestamp (start of day) */
-	timestamp: number;
-	/** Model name */
-	model: string;
-	/** Provider name */
-	provider: string;
-	/** Request count */
-	requests: number;
+export interface ModelPerformancePoint extends ModelTimeSeriesPoint {
 	/** Average TTFT in ms */
 	avgTtft: number | null;
 	/** Average tokens per second */

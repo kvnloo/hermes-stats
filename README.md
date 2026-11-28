@@ -2,6 +2,8 @@
 
 A usage dashboard for [Hermes Agent](https://github.com/NousResearch/hermes-agent): what every profile did, on which models, at what API-equivalent cost, where turns failed, and what to change. It is the [Oh My Pi](https://github.com/can1357/oh-my-pi) `omp stats` dashboard with its data layer swapped for Hermes's session stores and, if you make z0live voice calls, their traces (`~/.local/share/z0live/voice-traces`, or `--voice-traces DIR`).
 
+The Models tab also reads z0live replies and lane outcomes, plus optional external model usage from [versioned metadata-only JSONL](docs/MODEL-USAGE.md).
+
 ![Overview](docs/screenshots/overview.png)
 
 All screenshots come from a synthetic Hermes home (`scripts/demo_home.py`), not from anyone's real usage.

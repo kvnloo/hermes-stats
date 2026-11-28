@@ -6,6 +6,7 @@ import { type ChartSeries, Legend, Sparkline, TimeChart, useHiddenSeries } from 
 import { buildModelColorLookup, modelKey, OTHER_COLOR } from "../data/colors";
 import {
 	formatCompact,
+	formatCost,
 	formatDurationMs,
 	formatErrorRate,
 	formatEstimatedCost,
@@ -81,8 +82,9 @@ export function ModelsRoute({ active, range }: ModelsRouteProps) {
 		<div className="page">
 			<PageHeader
 				title="Models"
-				description={`Which models did the work in ${meta.windowLabel}, and how fast they answered.`}
+				description={`Model activity in ${meta.windowLabel}. Voice counts recorded replies and lane outcomes, not provider API calls.`}
 			/>
+			{query.data?.notices?.map(notice => <p className="dim" key={notice}>{notice}</p>)}
 
 			<QueryView
 				query={query}
@@ -112,7 +114,7 @@ export function ModelsRoute({ active, range }: ModelsRouteProps) {
 								<Stat
 									label="Requests"
 									value={formatInteger(view.totalRequests)}
-									hint={`${formatInteger(view.failedRequests)} failed`}
+									hint={`${formatInteger(view.failedRequests)} recorded failures`}
 									spark={view.requestTotals}
 								/>
 								<Stat
@@ -336,7 +338,7 @@ function buildModelColumns(view: ModelsView, expandedKey: string | null, bucketW
 				<LabelCell
 					lead={<Swatch color={view.swatches.get(modelKey(row.model, row.provider)) ?? OTHER_COLOR} />}
 					primary={<span className="mono">{row.model}</span>}
-					secondary={row.provider}
+					secondary={[row.provider, row.sources?.join(", "), row.location].filter(Boolean).join(" · ")}
 				/>
 			),
 		},
@@ -359,17 +361,19 @@ function buildModelColumns(view: ModelsView, expandedKey: string | null, bucketW
 			header: "Cost",
 			title: "API-equivalent estimate at public rates",
 			align: "right",
-			sort: row => row.totalCost,
-			render: row => <span className="num">{formatEstimatedCost(row.totalCost, row.unpricedRequests)}</span>,
+			sort: row => row.cost === undefined ? row.totalCost : row.cost ?? -1,
+			render: row => <span className="num">{row.cost === null ? "N/A" : row.cost === undefined
+				? formatEstimatedCost(row.totalCost, row.unpricedRequests) : formatCost(row.cost)}</span>,
 		},
 		{
 			key: "tokens",
 			header: "Tokens",
 			title: "Uncached input + cache reads + cache writes + output",
 			align: "right",
-			sort: row => sumConversationTokens(row),
+			sort: row => row.tokens === undefined ? sumConversationTokens(row) : row.tokens ?? -1,
 			render: row => {
-				const tokens = sumConversationTokens(row);
+				const tokens = row.tokens === undefined ? sumConversationTokens(row) : row.tokens;
+				if (tokens === null) return <span className="num dim">–</span>;
 				return (
 					<span className="num" title={formatInteger(tokens)}>
 						{formatCompact(tokens)}
@@ -383,15 +387,15 @@ function buildModelColumns(view: ModelsView, expandedKey: string | null, bucketW
 			title: "Cache reads ÷ (uncached input + cache reads)",
 			align: "right",
 			sort: row => row.cacheRate,
-			render: row => <span className="num">{formatPercent(row.cacheRate)}</span>,
+			render: row => <span className="num">{hasNativeBreakdown(row) ? formatPercent(row.cacheRate) : "–"}</span>,
 		},
 		{
 			key: "errors",
 			header: "Errors",
 			align: "right",
-			sort: row => row.errorRate,
+			sort: row => row.failures === null ? -1 : row.errorRate,
 			render: row =>
-				row.failedRequests === 0 ? (
+				row.failures === null ? <span className="num dim">–</span> : row.failedRequests === 0 ? (
 					<span className="num dim">0%</span>
 				) : (
 					<span title={`${formatInteger(row.failedRequests)} failed`}>
@@ -433,6 +437,10 @@ function buildModelColumns(view: ModelsView, expandedKey: string | null, bucketW
 	];
 }
 
+function hasNativeBreakdown(row: ModelStats) {
+	return !row.sources || (row.source === "hermes" && row.tokens !== null);
+}
+
 function ModelDetail({
 	model,
 	color,
@@ -467,16 +475,16 @@ function ModelDetail({
 							{
 								key: "err",
 								label: "Error rate",
-								value: (
+								value: model.failures === null ? "–" : (
 									<span className={`tone-${errorRateTone(model.errorRate)}`}>
 										{formatErrorRate(model.errorRate)}{" "}
 										<span className="dim">({formatInteger(model.failedRequests)} failed)</span>
 									</span>
 								),
 							},
-							{ key: "cache", label: "Cache rate", value: formatPercent(model.cacheRate) },
-							{ key: "reasoning", label: "Reasoning tokens", value: formatInteger(model.totalReasoningTokens) },
-							{ key: "tools", label: "Tool calls", value: formatInteger(model.totalToolCalls) },
+							{ key: "cache", label: "Cache rate", value: hasNativeBreakdown(model) ? formatPercent(model.cacheRate) : "–" },
+							{ key: "reasoning", label: "Reasoning tokens", value: hasNativeBreakdown(model) ? formatInteger(model.totalReasoningTokens) : "–" },
+							{ key: "tools", label: "Tool calls", value: hasNativeBreakdown(model) ? formatInteger(model.totalToolCalls) : "–" },
 						]}
 					/>
 				</div>
@@ -484,7 +492,9 @@ function ModelDetail({
 					<div className="section-label">Latency</div>
 					<KeyValues
 						items={[
-							{ key: "dur", label: "Avg duration (inferred)", value: formatDurationMs(model.avgDuration) },
+							{ key: "dur", label: model.source === "z0live-lane" ? "Avg tier time" : model.source && model.source !== "hermes" ? "Avg duration" : "Avg duration (inferred)", value: formatDurationMs(model.avgDuration) },
+							{ key: "p50", label: "p50 duration", value: formatDurationMs(model.p50Ms ?? null) },
+							{ key: "p90", label: "p90 duration", value: formatDurationMs(model.p90Ms ?? null) },
 							{ key: "tps", label: "Tokens/s", value: formatTokensPerSecond(model.avgTokensPerSecond) },
 						]}
 					/>
@@ -492,12 +502,12 @@ function ModelDetail({
 				<div>
 					<div className="section-label">Tokens</div>
 					<KeyValues
-						items={[
+						items={hasNativeBreakdown(model) ? [
 							{ key: "in", label: "Uncached input", value: formatCompact(model.totalInputTokens) },
 							{ key: "cr", label: "Cache read", value: formatCompact(model.totalCacheReadTokens) },
 							{ key: "cw", label: "Cache write", value: formatCompact(model.totalCacheWriteTokens) },
 							{ key: "out", label: "Output", value: formatCompact(model.totalOutputTokens) },
-						]}
+						] : [{ key: "total", label: "Total tokens", value: model.tokens == null ? "–" : formatCompact(model.tokens) }]}
 					/>
 				</div>
 				<div className="micro dim">

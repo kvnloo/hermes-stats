@@ -1,7 +1,7 @@
 """Metadata-only read model over z0live call traces (`<root>/<day>/<HHMMSS>-<call>.jsonl`).
 
-Only allowlisted event kinds are parsed, plus provider `turn.done` lines for the committing
-role; every other line (other rx/tx, audio payloads) is skipped before JSON decoding. From
+Only allowlisted event kinds are parsed, plus provider `turn.done` lines for both roles;
+every other line (other rx/tx, audio payloads) is skipped before JSON decoding. From
 parsed events only timing, flag, tier, role and model fields are kept. Transcript, request,
 answer, chat and lane text never reach the model.
 
@@ -20,7 +20,10 @@ import json
 import math
 from pathlib import Path
 import re
+import stat
 import time
+
+from . import stats_usage
 
 KINDS = frozenset({
     "call.created", "call.negotiated", "call.closed", "audio.on", "audio.off", "user.reaction",
@@ -88,6 +91,7 @@ class VoiceCall:
 class VoiceData:
     calls: tuple[VoiceCall, ...]  # ascending by start
     notices: tuple[str, ...]
+    usage: tuple[stats_usage.Event, ...] = ()
 
 
 def _num(value: object, upper: float = MAX_WALL) -> float | None:
@@ -124,9 +128,21 @@ def _rows(path: Path) -> tuple[list[dict], int]:
             if commit:
                 event = row.get("event")
                 turn = event.get("turn") if isinstance(event, dict) else None
-                if not isinstance(turn, dict) or turn.get("role") != "user":
+                if (row.get("ev"), row.get("src"), row.get("type")) != ("rx", "provider", "turn.done"):
                     continue
-                row = {"ev": "turn.user", "t": t, "wall": wall}  # drop everything but the clock
+                if not isinstance(turn, dict) or turn.get("role") not in ("user", "assistant"):
+                    continue
+                row = {"ev": "turn." + turn["role"], "t": t, "wall": wall,
+                       "id": stats_usage.label(turn.get("id"))}  # never retain transcript content
+            elif row.get("ev") not in KINDS:
+                continue
+            else:
+                fields = ("ev", "t", "wall", "did", "engine", "model", "profile", "seconds", "reason",
+                          "setup_s", "first_s", "s", "tier", "first", "closed", "dir", "at",
+                          "correction", "frustration", "repeat", "barge_in")
+                row = {key: row[key] for key in fields if key in row} | (
+                    {"errors": {k: v if v in ("SKIP", "empty") else "failed" for k, v in row["errors"].items()
+                                if stats_usage.label(k)}} if isinstance(row.get("errors"), dict) else {})
             rows.append(row)
     rows.sort(key=lambda r: r["t"])
     return rows, bad
@@ -159,7 +175,7 @@ def _turn_gaps(rows: list[dict]) -> dict[float, float]:
 
 
 def _call(path: Path, rows: list[dict], now: float) -> VoiceCall | None:
-    if not rows:
+    if not rows or all(r["ev"] == "turn.assistant" for r in rows):
         return None
     created = next((r for r in rows if r["ev"] == "call.created"), None)
     closed = next((r for r in rows if r["ev"] == "call.closed"), None)
@@ -244,9 +260,43 @@ def _call(path: Path, rows: list[dict], now: float) -> VoiceCall | None:
         tuple(sorted(handoffs, key=lambda h: h.at)))
 
 
-def load(root: Path, *, now: float | None = None) -> VoiceData:
+def _usage(path: Path, rows: list[dict], location: str | None) -> list[stats_usage.Event]:
+    created = next((r for r in rows if r["ev"] == "call.created"), None)
+    if created is None:
+        return []
+    # Filename (writer's call id) + creation time is invariant across ordinary copies and exports.
+    call = f"{path.stem}:{created['wall']}"
+    def identity(*parts) -> str:
+        return hashlib.sha256(json.dumps((call, *parts), separators=(",", ":")).encode()).hexdigest()
+
+    model = stats_usage.label(created.get("model"))
+    engine = stats_usage.provider_label(created.get("engine"))
+    events: dict[tuple, stats_usage.Event] = {}
+    for r in rows:
+        at = round(r["wall"] * 1000)
+        if r["ev"] == "turn.assistant" and model:
+            key = ("turn", r.get("id") or (r["t"], at))
+            events.setdefault(key, stats_usage.Event("z0live", identity(*key), at, model, engine, location))
+        elif r["ev"] == "lanes.tier":
+            did, tier = (stats_usage.label(r.get(k)) for k in ("did", "tier"))
+            if not did or not tier:
+                continue
+            winner = stats_usage.label(r.get("model"))
+            results: dict[str, tuple[float | None, bool]] = {
+                m: (None, status not in ("SKIP", "empty")) for m, status in r.get("errors", {}).items()}
+            if winner:
+                seconds = _num(r.get("s"), 86_400)
+                results[winner] = (seconds * 1000 if seconds is not None else None, False)
+            for m, (duration, failed) in results.items():
+                key = ("lane", did, tier, m)
+                events.setdefault(key, stats_usage.Event("z0live-lane", identity(*key), at, m,
+                                                         location=location, duration=duration, failed=failed))
+    return list(events.values())
+
+
+def load(root: Path, *, now: float | None = None, location: str | None = None) -> VoiceData:
     now = time.time() if now is None else now
-    calls, notices = [], []
+    calls, notices, events = [], [], []
     if not root.is_dir():
         return VoiceData((), ("z0live trace directory not found.",))
     bad = unreadable = oversized = 0
@@ -254,7 +304,10 @@ def load(root: Path, *, now: float | None = None) -> VoiceData:
         if path.is_symlink() or path.parent.is_symlink():
             continue
         try:
-            if path.stat().st_size > MAX_FILE_BYTES:
+            info = path.stat()
+            if not stat.S_ISREG(info.st_mode):
+                continue
+            if info.st_size > MAX_FILE_BYTES:
                 oversized += 1
                 continue
             rows, malformed = _rows(path)
@@ -265,6 +318,7 @@ def load(root: Path, *, now: float | None = None) -> VoiceData:
         call = _call(path, rows, now)
         if call is not None:
             calls.append(call)
+            events.extend(_usage(path, rows, location))
     if bad:
         notices.append(f"{bad} malformed z0live trace records skipped.")
     if unreadable:
@@ -272,4 +326,5 @@ def load(root: Path, *, now: float | None = None) -> VoiceData:
     if oversized:
         notices.append(f"{oversized} z0live trace files over {MAX_FILE_BYTES >> 20} MB skipped.")
     calls.sort(key=lambda c: c.started)
-    return VoiceData(tuple(calls), tuple(notices))
+    usage = stats_usage.reconcile(events)
+    return VoiceData(tuple(calls), tuple(notices) + usage.notices, usage.events)

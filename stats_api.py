@@ -16,6 +16,7 @@ from urllib.parse import parse_qs
 
 from .stats_hermes import Call, HermesData, Session, ToolUse
 from .stats_voice import VoiceCall, VoiceData
+from .stats_usage import Event, UsageData
 
 HOUR_MS = 3_600_000
 DAY_MS = 24 * HOUR_MS
@@ -161,18 +162,56 @@ def overview(data: HermesData, w: Window) -> Json:
     }
 
 
-def models(data: HermesData, w: Window) -> Json:
-    calls = _in(data, w)
-    by_model = [{"model": m, "provider": p, **aggregate(group)}
-                for (m, p), group in _group(calls, lambda c: (c.model, c.provider)).items()]
+def _model_metrics(calls: list[Call], events: list[Event]) -> Json:
+    sources = sorted(({"hermes"} if calls else set()) | {e.source for e in events})
+    locations = {e.location for e in events} | ({None} if calls else set())
+    durations = [c.duration for c in calls if c.duration is not None] + [e.duration for e in events if e.duration is not None]
+    native = aggregate(calls)
+    missing_cost = sum(c.calls for c in calls if not c.cost and c.provider != "local") + sum(e.cost is None for e in events)
+    total_cost = native["totalCost"] + sum(e.cost or 0 for e in events)
+    requests = native["totalRequests"] + len(events)
+    missing_failure = sum(c.calls for c in calls if c.kind != "turn" or c.stop == "unknown") + sum(e.failed is None for e in events)
+    failed = native["failedRequests"] + sum(e.failed is True for e in events)
+    tokens_known = all(c.usage_recorded for c in calls) and all(e.tokens is not None for e in events)
+    # Latency sources measure different things. Don't compute a blended percentile.
+    same_latency = len({"hermes" for c in calls if c.duration is not None} |
+                       {e.source for e in events if e.duration is not None}) <= 1
+    return {**native, "totalRequests": requests, "failedRequests": failed,
+            "successfulRequests": native["successfulRequests"] + sum(e.failed is False for e in events),
+            "errorRate": failed / requests, "totalCost": total_cost, "unpricedRequests": missing_cost,
+            "firstTimestamp": min([c.at for c in calls] + [e.at for e in events]),
+            "lastTimestamp": max([c.at for c in calls] + [e.at for e in events]),
+            "avgDuration": sum(durations) / len(durations) if durations and same_latency else None,
+            "requests": requests,
+            "tokens": _int(sum(c.tokens for c in calls)) + sum(e.tokens or 0 for e in events) if tokens_known else None,
+            "p50Ms": _quantile(durations, 0.5) if same_latency else None,
+            "p90Ms": _quantile(durations, 0.9) if same_latency else None,
+            "cost": total_cost if not missing_cost else None,
+            "failures": failed if not missing_failure else None,
+            "location": next(iter(locations)) if len(locations) == 1 else None,
+            "source": sources[0] if len(sources) == 1 else None, "sources": sources}
+
+
+def models(data: HermesData, w: Window, usage: UsageData = UsageData()) -> Json:
+    calls, events = _in(data, w), [e for e in usage.events if w.has(e.at)]
+    def pair(r: Call | Event) -> tuple[str, str]:
+        return r.model, r.provider or "unknown"
+
+    def rows(key: Callable):
+        native, external = _group(calls, key), _group(events, key)
+        for ident in sorted(native.keys() | external.keys()):
+            yield ident, _model_metrics(native.get(ident, []), external.get(ident, []))
+
+    by_model = [{"model": m, "provider": p, **metrics} for (m, p), metrics in rows(pair)]
     series, performance = [], []
-    for (at, m, p), group in sorted(_group(calls, lambda c: (w.bucket(c.at), c.model, c.provider)).items()):
-        requests = sum(c.calls for c in group)
-        series.append({"timestamp": at, "model": m, "provider": p, "requests": requests})
-        performance.append({"timestamp": at, "model": m, "provider": p, "requests": requests,
-                            "avgTtft": None, "avgTokensPerSecond": _throughput(group)})
+    for (at, (m, p)), metrics in rows(lambda r: (w.bucket(r.at), pair(r))):
+        point = {"timestamp": at, "model": m, "provider": p,
+                 **{k: metrics[k] for k in ("requests", "tokens", "p50Ms", "p90Ms", "cost", "failures",
+                                              "location", "source", "sources")}}
+        series.append(point)
+        performance.append({**point, "avgTtft": metrics["avgTtft"], "avgTokensPerSecond": metrics["avgTokensPerSecond"]})
     return {"byModel": sorted(by_model, key=lambda r: -r["totalRequests"]), "modelSeries": series,
-            "modelPerformanceSeries": performance}
+            "modelPerformanceSeries": performance, "notices": list(usage.notices)}
 
 
 def costs(data: HermesData, w: Window) -> Json:
@@ -533,7 +572,8 @@ def _limit(params: dict[str, list[str]], default: int) -> int:
     return int(raw)
 
 
-def route(path: str, query: str, data: HermesData, voice: VoiceData, now_ms: int) -> Any:
+def route(path: str, query: str, data: HermesData, voice: VoiceData, now_ms: int,
+          usage: UsageData = UsageData()) -> Any:
     """GET /api/... -> JSON-ready payload. Raises NotFound or BadRequest."""
     params = parse_qs(query, keep_blank_values=True)
 
@@ -548,7 +588,7 @@ def route(path: str, query: str, data: HermesData, voice: VoiceData, now_ms: int
 
     routes: dict[str, Callable[[], Any]] = {
         "/api/stats/overview": lambda: overview(data, w()),
-        "/api/stats/model-dashboard": lambda: models(data, w()),
+        "/api/stats/model-dashboard": lambda: models(data, w(), UsageData(voice.usage + usage.events, usage.notices)),
         "/api/stats/costs": lambda: costs(data, w()),
         "/api/stats/folders": lambda: folders(data, w()),
         "/api/stats/tools": lambda: tools(data, w()),
