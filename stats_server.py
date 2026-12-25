@@ -27,6 +27,8 @@ ASSETS = {
     "/favicon.ico": ("favicon.ico", "image/x-icon"),
 }
 LOOPBACK = frozenset({"127.0.0.1", "localhost", "[::1]"})
+# Also accept the TV (z0live-tv) port 8793 for proxy compatibility
+TV_PORTS = frozenset({"8793"})
 POLL_S = 3.0
 SNAPSHOT_TRACES = 25
 SNAPSHOT_ROWS = 2_000
@@ -195,7 +197,7 @@ class Handler(BaseHTTPRequestHandler):
     def _host_ok(self) -> bool:
         host = (self.headers.get("Host") or "").lower()
         name, _, port = host.rpartition(":") if not host.endswith("]") else (host, "", "")
-        return name in self.server.hosts and port == str(self.server.server_address[1])
+        return name in self.server.hosts and (port == str(self.server.server_address[1]) or port in TV_PORTS)
 
     def _send(self, status: int, body: bytes, kind: str, extra: dict[str, str] | None = None) -> None:
         self.send_response(status)
