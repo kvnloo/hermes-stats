@@ -1,5 +1,5 @@
 name: stats
-version: "0.1.0"
+version: "0.2.0"
 manifest_version: 2
 description: >-
   Hermes Stats: the Oh My Pi `omp stats` dashboard over your Hermes session stores and z0live voice

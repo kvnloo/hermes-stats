@@ -94,7 +94,11 @@ class InstallAndLoadTest(unittest.TestCase):
         cls.home = tmp / "home"
         cls.voice_root = tmp / "voice-traces"
         cls.home.mkdir()
-        cls.env = {**os.environ, "HERMES_HOME": str(cls.home), "HERMES_MOBILE_VOICE_TRACE_DIR": str(cls.voice_root)}
+        # Only the two explicit fixtures belong here. A detached default-plugin install
+        # can otherwise still be writing when TemporaryDirectory cleans up this home.
+        cls.env = {**os.environ, "HERMES_HOME": str(cls.home),
+                   "HERMES_DISABLE_LAZY_INSTALLS": "1",
+                   "HERMES_MOBILE_VOICE_TRACE_DIR": str(cls.voice_root)}
 
         # The working tree as it is, uncommitted edits included; no build output beyond the committed dist.
         stats_src = tmp / "stats-src"
